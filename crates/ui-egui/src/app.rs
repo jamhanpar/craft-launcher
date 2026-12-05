@@ -1148,29 +1148,26 @@ impl LauncherUi {
         let notes_open = matches!(self.dialog, Some(Dialog::Notes(_)));
         // The interface's zoom keys are egui's own in the browser; the desktop's runtime turns those off.
         let keys = notes_open || cfg!(not(target_arch = "wasm32"));
-        let (delta, zoom_in, zoom_out, reset) = ctx.input_mut(|i| {
-            let delta = i.zoom_delta();
+        // Keys only: Ctrl (Cmd) with the wheel does not zoom (Jeremy, 03/12). egui turns that
+        // wheel into `zoom_delta`, which is left unread, so it neither zooms nor scrolls.
+        let (zoom_in, zoom_out, reset) = ctx.input_mut(|i| {
             let reset = keys && i.consume_shortcut(&kb_shortcuts::ZOOM_RESET);
             let zoom_in = keys && (i.consume_shortcut(&kb_shortcuts::ZOOM_IN) || i.consume_shortcut(&kb_shortcuts::ZOOM_IN_SECONDARY));
             let zoom_out = keys && i.consume_shortcut(&kb_shortcuts::ZOOM_OUT);
-            (delta, zoom_in, zoom_out, reset)
+            (zoom_in, zoom_out, reset)
         });
-        let delta = if delta.is_finite() && delta > 0.0 { delta } else { 1.0 };
         let step = match (zoom_in, zoom_out) {
             (true, false) => 0.1,
             (false, true) => -0.1,
             _ => 0.0,
         };
         if notes_open {
-            self.notes_zoom = if reset { 1.0 } else { ((self.notes_zoom + step) * delta).clamp(0.5, 3.0) };
+            self.notes_zoom = if reset { 1.0 } else { (self.notes_zoom + step).clamp(0.5, 3.0) };
         } else if reset {
             self.set_zoom(ctx, 1.0);
-        } else if step != 0.0 || delta != 1.0 {
-            let mut zoom = self.zoom(ctx);
-            if step != 0.0 {
-                zoom = ((zoom + step) * 10.0).round() / 10.0;
-            }
-            self.set_zoom(ctx, (zoom * delta).clamp(0.2, 5.0));
+        } else if step != 0.0 {
+            let zoom = ((self.zoom(ctx) + step) * 10.0).round() / 10.0;
+            self.set_zoom(ctx, zoom.clamp(0.2, 5.0));
         }
     }
 
@@ -1226,14 +1223,17 @@ impl LauncherUi {
         }
 
         // The bars' separator lines are the hairlines under the header and over the footer.
-        egui::Panel::top("header")
+        let header_has_search = egui::Panel::top("header")
             .frame(egui::Frame::new().fill(tokens.top_bar))
             .exact_size(crate::views::header_height(&ctx))
             .resizable(false)
-            .show(ui, |ui| self.header(ui, host.title_bar()));
+            .show(ui, |ui| self.header(ui, host.title_bar()))
+            .inner;
         let footer_padding = if self.nightly.active && ui.available_width() < 360.0 { 8 } else { 20 };
-        let show_footer = !crate::views::wide_header(&ctx) || self.nightly.active || self.checking;
-        let footer = show_footer
+        // The footer (links, and check status while checking) stays at every width. 7a086ee hid it
+        // on the wide layout outside Nightly and checks, so it only flashed up during a refresh;
+        // Jeremy wants it kept (03/12), a departure from the v1.0 "no bottom bar on Ready" mockups.
+        let footer = (!matches!(self.dialog, Some(Dialog::Settings)))
             .then(|| {
                 egui::Panel::bottom("footer")
                     .frame(egui::Frame::new().fill(tokens.bg).inner_margin(egui::Margin::symmetric(footer_padding, 0)))
@@ -1246,9 +1246,16 @@ impl LauncherUi {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(tokens.bg)).show(ui, |ui| {
             let room = ui.available_rect_before_wrap();
             let layout = crate::catalog_layout::CatalogLayout::new(room.width(), self.settings.icon_size);
-            let settings_page = crate::views::wide_header(&ctx) && matches!(self.dialog, Some(Dialog::Settings));
+            let settings_page = matches!(self.dialog, Some(Dialog::Settings));
             let width = if settings_page { layout.rail.min(1360.0) } else { layout.rail };
             let rail = egui::Rect::from_center_size(room.center(), egui::vec2(width, room.height()));
+            if !settings_page && !self.nightly.active && (self.page == Page::Apps || (self.page == Page::Extensions && !self.flags.extensions)) {
+                self.set_page(Page::Apps);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.fonts.hidden();
+                self.apps_page(ui, room, rail, header_has_search);
+                return;
+            }
             ui.scope_builder(egui::UiBuilder::new().max_rect(rail), |ui| {
                 if settings_page {
                     ui.add_space(20.0);
@@ -1258,23 +1265,36 @@ impl LauncherUi {
                     }
                     return;
                 }
+                if !header_has_search {
+                    let top = if self.nightly.active { 8 } else { 16 };
+                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top, bottom: 0 }).show(ui, |ui| {
+                        self.apps_search(ui, ui.available_width());
+                    });
+                }
                 // The Pre-Release channel has its own page; Apps and Fonts belong to Stable.
                 if self.nightly.active {
                     #[cfg(not(target_arch = "wasm32"))]
                     self.fonts.hidden();
-                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 24, bottom: 0 }).show(ui, |ui| {
-                        ui.add_space(12.0);
+                    // The stacked search already separates the page from the header.
+                    // Avoid adding the desktop page's full top gap below it in short windows.
+                    let top = if header_has_search { 24 } else { 8 };
+                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top, bottom: 0 }).show(ui, |ui| {
+                        if header_has_search {
+                            ui.add_space(12.0);
+                        }
                         self.nightly_page(ui);
                     });
                     return;
                 }
-                let library_page = self.page != Page::Apps && crate::views::wide_header(ui.ctx());
+                let library_page = self.page != Page::Apps;
                 if !library_page {
-                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 24, bottom: 0 }).show(ui, |ui| self.toolbar(ui));
+                    let top = if header_has_search { 24 } else { 12 };
+                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top, bottom: 0 }).show(ui, |ui| self.toolbar(ui));
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.page == Page::Fonts {
-                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 24, bottom: 0 }).show(ui, |ui| {
+                    let top = if header_has_search { 24 } else { 12 };
+                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top, bottom: 0 }).show(ui, |ui| {
                         let language = drawable_lang(&self.settings.language, self.cjk_font).code();
                         self.fonts.ui(ui, &self.framework.host, &mut self.settings.fonts, language);
                     });
@@ -1282,17 +1302,20 @@ impl LauncherUi {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 self.fonts.hidden();
-                ui.add_space(if library_page { 24.0 } else { 18.0 });
+                ui.add_space(if library_page { if header_has_search { 24.0 } else { 12.0 } } else { 18.0 });
+                // Apps left above and Fonts returned. Respect the feature flag here too.
                 if self.page == Page::Extensions && self.flags.extensions {
                     self.extensions.show(ui, self.backend.as_ref());
-                } else {
-                    self.apps_page(ui);
                 }
             });
         });
         // Draw the popup over the page but let any modal that opened this frame take precedence.
         self.nightly_check_details_popup(&ctx, footer);
-        self.details_drawer(&ctx);
+        if matches!(self.dialog, Some(Dialog::Settings)) {
+            self.detail_zoom = false;
+        } else {
+            self.details_drawer(&ctx);
+        }
         self.dialogs(&ctx, host);
         self.nightly_consent_modal(&ctx);
         self.flush_actions();
@@ -1303,34 +1326,81 @@ impl LauncherUi {
     }
 
     /// The Craft App Suite as cards or a table, below the toolbar.
-    fn apps_page(&mut self, ui: &mut egui::Ui) {
+    ///
+    /// The scroll area spans the whole panel (`room`), so its bar runs down the window's right
+    /// edge from just under the header (Jeremy, 03/12), while the cards keep to the centred
+    /// `rail`. The toolbar stays put over the top of that area. Invariant: the cards' clip starts
+    /// at the toolbar's bottom, so a card under it neither shows nor takes the pointer, and keyboard
+    /// focus scrolls a card clear of it (egui measures what is visible by that clip). The gap under
+    /// the toolbar is content, not clip: at scroll 0 the first row sits a gap below the clip edge.
+    /// A row lying exactly on that edge lost its top border to the renderer's pixel rounding
+    /// (Jeremy, 03/12: "the tops get cut off").
+    fn apps_page(&mut self, ui: &mut egui::Ui, room: egui::Rect, rail: egui::Rect, header_has_search: bool) {
         let tokens = Tokens::get(ui.ctx());
         let ids = self.visible_ids();
+        // The toolbar is drawn after the cards, so it lies above them for the pointer; until it
+        // has been measured once, a guess of one row keeps the first frame close. Two heights:
+        // the toolbar's own bottom (where the clip starts) and, a gap lower, where the content starts.
+        let toolbar_key = egui::Id::unique("apps-toolbar-height");
+        let (toolbar_h, content_h) = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(toolbar_key)).unwrap_or((60.0, 78.0));
+        let cards_top = (room.top() + toolbar_h).min(room.bottom());
         // The table is wider than a narrow window: let it scroll sideways too.
         let scroll = match self.settings.view {
             ViewMode::Grid => egui::ScrollArea::vertical(),
             ViewMode::Table => egui::ScrollArea::both(),
         };
-        scroll.auto_shrink(false).show(ui, |ui| {
-            // Escape must run even when search/filter leaves no rows (grid/table skipped).
-            self.clear_pin_drag_on_escape(ui);
-            if ids.is_empty() {
-                ui.add_space(40.0);
-                ui.vertical_centered(|ui| {
-                    crate::widgets::hud(ui, tl!("No apps match"), tokens.muted);
-                });
-            } else {
-                match self.settings.view {
-                    ViewMode::Grid => self.grid(ui, &ids),
-                    ViewMode::Table => self.table(ui, &ids),
-                }
-            }
-            ui.add_space(16.0);
-            // The drop targets have seen this frame's pointer: a released drag ends here.
-            if !ui.input(|i| i.pointer.primary_down()) {
-                self.pin_dragging = None;
-            }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
+            scroll.id_salt("apps-page").auto_shrink(false).show(ui, |ui| {
+                let mut clip = ui.clip_rect();
+                clip.min.y = clip.min.y.max(cards_top);
+                ui.set_clip_rect(clip);
+                ui.add_space(content_h);
+                // Position the centred rail relative to the scroll content, not the window.
+                // Its x origin moves with horizontal scrolling (the narrow table can overflow).
+                let left = ui.max_rect().left() + rail.left() - room.left();
+                let column = egui::Rect::from_min_size(egui::pos2(left, ui.cursor().top()), egui::vec2(rail.width(), f32::INFINITY));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| self.apps_page_body(ui, &ids, &tokens));
+            });
         });
+        let drawn = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(rail), |ui| {
+                if !header_has_search {
+                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 16, bottom: 0 }).show(ui, |ui| {
+                        self.apps_search(ui, ui.available_width());
+                    });
+                }
+                let top = if header_has_search { 24 } else { 12 };
+                let band = egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top, bottom: 0 }).show(ui, |ui| self.toolbar(ui));
+                ui.add_space(18.0);
+                (band.response.rect.bottom() - rail.top(), ui.cursor().top() - rail.top())
+            })
+            .inner;
+        if (drawn.0 - toolbar_h).abs() > 0.5 || (drawn.1 - content_h).abs() > 0.5 {
+            ui.ctx().data_mut(|d| d.insert_temp(toolbar_key, drawn));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// The cards or the table, and what ends a pin drag, inside the page's scroll area.
+    fn apps_page_body(&mut self, ui: &mut egui::Ui, ids: &[&'static str], tokens: &Tokens) {
+        // Escape must run even when search/filter leaves no rows (grid/table skipped).
+        self.clear_pin_drag_on_escape(ui);
+        if ids.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                crate::widgets::hud(ui, tl!("No apps match"), tokens.muted);
+            });
+        } else {
+            match self.settings.view {
+                ViewMode::Grid => self.grid(ui, ids),
+                ViewMode::Table => self.table(ui, ids),
+            }
+        }
+        ui.add_space(16.0);
+        // The drop targets have seen this frame's pointer: a released drag ends here.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.pin_dragging = None;
+        }
     }
 
     /// The page the window shows.
@@ -1387,6 +1457,11 @@ impl LauncherUi {
         self.visible_ids()
     }
 
+    /// Test hook: whether the app under `id` counts as installed on this computer.
+    pub fn is_installed_for_test(&self, id: &str) -> bool {
+        self.is_installed(id)
+    }
+
     /// Whether search and the details drawer's catalog-wide navigation may offer `entry`: it runs
     /// here, it is not a Nightly-only app outside the Hidden list, and it is not a community app
     /// while community apps are hidden. The page's status and publisher filters do not apply.
@@ -1430,7 +1505,7 @@ impl LauncherUi {
     }
 
     /// The ids to show, filtered and sorted. Pinned apps stay first in the user's pin order;
-    /// the active sort (and the grid's installed / not-installed split) applies only to the rest.
+    /// the active sort applies only to the rest, installed or not, in one list (Jeremy, 03/12).
     pub(crate) fn visible_ids(&self) -> Vec<&'static str> {
         let needle = if self.search_open { String::new() } else { self.search.trim().to_lowercase() };
         let mut list: Vec<(usize, &AppEntry)> = self
@@ -1449,9 +1524,8 @@ impl LauncherUi {
             .collect();
         let platform = self.platform;
         let manage = self.caps.manage_apps;
-        // The grid offers its own few orders (`views::grid_sort_now`); the table sorts by its columns.
-        let grid = self.settings.view == ViewMode::Grid;
-        let (sort, desc) = if grid { crate::views::grid_sort_now(&self.settings) } else { (self.settings.sort, self.settings.sort_descending) };
+        // Use the same effective order as the toolbar caption.
+        let (sort, desc) = crate::views::effective_sort(&self.settings);
         let dir = |o: std::cmp::Ordering| if desc { o.reverse() } else { o };
         // Empty cells (not installed, no release) go last whichever way the column sorts.
         let opt = |a: Option<std::cmp::Ordering>, a_some: bool, b_some: bool| match (a_some, b_some) {
@@ -1489,15 +1563,14 @@ impl LauncherUi {
                     let (x, y) = (at(a), at(b));
                     opt(x.zip(y).map(|(x, y)| x.cmp(&y)), x.is_some(), y.is_some())
                 }
+                SortKey::Installation => {
+                    let missing = |e: &AppEntry| !e.status(platform, manage).is_installed();
+                    dir(missing(a).cmp(&missing(b))).then(a.app.name.cmp(b.app.name))
+                }
             };
             // Ties keep suite order.
             ord.then(ia.cmp(ib))
         });
-        // The grid shows installed apps first among the unpinned set, then the rest under
-        // "Not installed" (the sort holds within each group; the sort is stable).
-        if grid {
-            rest.sort_by_key(|(_, e)| !e.status(platform, manage).is_installed());
-        }
         list = pinned;
         list.append(&mut rest);
         list.into_iter().map(|(_, e)| e.app.id).collect()
@@ -2202,6 +2275,8 @@ mod tests {
         h.run_steps(2);
         {
             let launcher = h.state_mut().as_mut().expect("harness state");
+            #[cfg(not(target_arch = "wasm32"))]
+            launcher.preview_font_library(Vec::new());
             launcher.search = "craft".into();
             launcher.search_open = true;
         }
