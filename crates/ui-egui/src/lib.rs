@@ -21,6 +21,7 @@ mod back_to_top;
 mod bar;
 mod bell;
 mod boxes;
+pub mod brand;
 mod buttons;
 mod card_order;
 mod card_parts;
@@ -91,4 +92,4 @@ pub use i18n::{
 pub use settings::{FontSettings, Settings};
 pub use settings_appearance::ShortcutIcon;
 pub use settings_general::{Runtime, RuntimeFolder};
-pub use settings_storage::{Disk, MoveSupport, Storage, StorageFolder};
+pub use settings_storage::{Disk, MoveSupport, Storage, StorageApp, StorageFolder};
